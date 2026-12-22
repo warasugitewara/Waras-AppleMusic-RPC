@@ -2,6 +2,7 @@ package com.warasugi.amrpc.data
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * NotificationListenerService(検出側)と RpcBridgeService(送信側)は同一プロセスで
@@ -32,7 +33,7 @@ object BridgeStatus {
     val state: StateFlow<BridgeUiState> = _state
 
     fun set(transform: (BridgeUiState) -> BridgeUiState) {
-        _state.value = transform(_state.value)
+        _state.update(transform) // 複数スレッドから書くため、他方の更新を消さないようにする
     }
 
     fun reset() {

@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -17,7 +18,7 @@ import java.util.concurrent.TimeUnit
  * artworkUrl100 は ".../100x100bb.jpg" 形式で、"100x100bb" を希望サイズに
  * 置換すると高解像度版が取れる(長年使われている標準手法)。
  *
- * 注意: この呼び出しだけは Twingate ではなく公衆インターネットに出る
+ * 注意: この呼び出しだけは自宅 LAN / WireGuard 内ではなく公衆インターネットに出る
  * (title/artist が Apple に送られる)。設定で無効化できる。
  */
 class ArtworkResolver(
@@ -31,11 +32,20 @@ class ArtworkResolver(
     // 値が空文字 = 「検索したが見つからなかった」ネガティブキャッシュ。
     private val cache = LruCache<String, String>(256)
 
+    /**
+     * 見つからなければ null(キャッシュする)。通信失敗や不正な応答は
+     * IOException を投げ、キャッシュしない(次の機会に再検索できる)。
+     */
+    @Throws(IOException::class)
     suspend fun resolve(title: String, artist: String): String? = withContext(Dispatchers.IO) {
         val key = "$artist|$title".lowercase()
         cache.get(key)?.let { return@withContext it.ifEmpty { null } }
 
-        val result = runCatching { lookup(title, artist) }.getOrNull()
+        val result = try {
+            lookup(title, artist)
+        } catch (e: Exception) {
+            throw IOException("アートワーク検索に失敗", e)
+        }
         cache.put(key, result ?: "")
         result
     }
@@ -51,8 +61,8 @@ class ArtworkResolver(
             .build()
 
         client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val body = resp.body?.string() ?: return null
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            val body = resp.body?.string() ?: throw IOException("応答が空")
             val json = JSONObject(body)
             val results = json.optJSONArray("results") ?: return null
             if (results.length() == 0) return null

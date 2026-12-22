@@ -36,6 +36,7 @@ class BridgeClient(
         .build()
 
     @Volatile private var ws: WebSocket? = null
+    @Volatile private var ready = false
     @Volatile private var shouldRun = false
     @Volatile private var url: String = ""
     @Volatile private var token: String = ""
@@ -60,8 +61,11 @@ class BridgeClient(
         onState(ConnectionState.IDLE, "停止中")
     }
 
-    /** 接続中なら送信して true。未接続なら false。 */
-    fun send(text: String): Boolean = ws?.send(text) ?: false
+    /**
+     * 接続中なら送信して true。未接続なら false。
+     * ready 前に渡すと OkHttp が溜めて後から古い位置のまま送るため、ready まで送らない。
+     */
+    fun send(text: String): Boolean = ready && ws?.send(text) ?: false
 
     /**
      * ネットワーク復帰(VPN 再確立・Wi-Fi/モバイル切替)時に呼ぶ。
@@ -78,6 +82,7 @@ class BridgeClient(
 
     private fun connect() {
         if (!shouldRun) return
+        ready = false
         onState(ConnectionState.CONNECTING, "接続中… ($url)")
         val request = try {
             Request.Builder()
@@ -116,6 +121,7 @@ class BridgeClient(
             when (op) {
                 "ready" -> {
                     backoffMs = 1_000L
+                    ready = true
                     onState(ConnectionState.READY, "接続済み")
                     onReady() // 再接続直後でも現在の再生状態を送り直す
                 }
