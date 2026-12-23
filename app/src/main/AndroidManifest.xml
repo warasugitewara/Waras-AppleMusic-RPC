@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- WS/HTTP 通信(Twingate オーバーレイ越しの平文 HTTP/WS) と iTunes 検索 API -->
+    <!-- WS/HTTP 通信(自宅 LAN または WireGuard 経由の平文 HTTP/WS) と iTunes 検索 API -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
@@ -54,7 +54,7 @@
             <!-- specialUse の用途宣言(API 34+ で必須)。 -->
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Relays now-playing media metadata to a self-hosted Discord Rich Presence bridge over a private (Twingate) overlay network. The service must hold a persistent WebSocket while the user is listening to music so playback updates appear in real time." />
+                android:value="Relays now-playing media metadata to a self-hosted Discord Rich Presence bridge over a private network (home LAN or WireGuard VPN). The service must hold a persistent WebSocket while the user is listening to music so playback updates appear in real time." />
         </service>
 
     </application>

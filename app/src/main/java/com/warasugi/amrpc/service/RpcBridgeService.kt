@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.warasugi.amrpc.App
 import com.warasugi.amrpc.data.BridgeStatus
@@ -27,6 +28,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import kotlin.math.abs
 
 /**
@@ -37,9 +40,12 @@ import kotlin.math.abs
  *    (既定 20s)ごとに「現在位置入りで」再送して TTL を更新する。
  *  - 再送ごとに position_ms を現在値にするため PC 側 start=now-position がずれない。
  *  - 曲変更/再生・一時停止/シーク時は即送信。位置だけの細かい更新は送らない。
- *  - 再生が止まったら grace 後に clear を送って自分を止める(TTL 待ちで残らない)。
- *  - 再接続直後(ready)は PC 側でソースが失効しているため現在状態を必ず再送。
- *  - アートワークは非同期解決。まずテキストだけ送り、URL が取れたら貼り直す。
+ *  - セッションが消えたら約 3 秒後に clear を送り、grace 後に自分を止める。
+ *  - 一時停止が 5 分続いたら clear を送り、再生再開か曲変更まで送信を止める。
+ *  - 再接続直後(ready)は PC 側でソースが失効しているため現在状態を必ず再送
+ *    (一時停止で消した後を除く)。
+ *  - アートワークは最大 1.5 秒待って 1 通にまとめる。間に合わなければテキストだけ
+ *    送り、URL が取れたら貼り直す。
  */
 class RpcBridgeService : android.app.Service() {
 
@@ -52,8 +58,14 @@ class RpcBridgeService : android.app.Service() {
     private val sendMutex = Mutex()
     @Volatile private var lastSent: PlaybackSnapshot? = null
     @Volatile private var seq = 0
-    @Volatile private var artworkUrl: String? = null
-    @Volatile private var artworkKey: String? = null
+    // 以下 4 つは sendMutex 内でのみ読み書きする。
+    private var lastSentArt: String? = null
+    private var pausedSnapshot: PlaybackSnapshot? = null
+    private var pausedAtMs = 0L
+    private var pauseCleared = false
+
+    private val artworkLock = Any()
+    private var artworkLookup: ArtworkLookup? = null // artworkLock で保護
     private var graceJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -83,7 +95,7 @@ class RpcBridgeService : android.app.Service() {
     }
 
     /**
-     * ネットワーク変化(Wi-Fi↔モバイル切替、Twingate トンネル再確立)を検知したら
+     * ネットワーク変化(Wi-Fi↔モバイル切替、WireGuard トンネル再確立)を検知したら
      * バックオフ待ちを打ち切って即再接続する。検知しないと OkHttp の ping 失敗
      * (最長20秒)+指数バックオフ(最長30秒)まで復帰が遅れる。
      */
@@ -120,9 +132,10 @@ class RpcBridgeService : android.app.Service() {
     /** UI から設定変更後に呼ばれる。新しいホスト/トークン/解像度で接続し直す。 */
     private fun reload() {
         settings = Settings(this)
-        artwork = ArtworkResolver(country = settings.country, size = settings.artworkSize)
-        artworkKey = null
-        artworkUrl = null
+        synchronized(artworkLock) {
+            artwork = ArtworkResolver(country = settings.country, size = settings.artworkSize)
+            artworkLookup = null
+        }
         client.stop()
         if (settings.isConfigured) {
             client.start(settings.wsUrl, settings.token)
@@ -138,8 +151,9 @@ class RpcBridgeService : android.app.Service() {
             getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
         }
         networkCallback = null
-        client.stop()
         scope.cancel()
+        client.send(PresenceBuilder.clear(settings.sourceId)) // close より先に送り切られる
+        client.stop()
         BridgeStatus.reset()
         isRunning = false
         super.onDestroy()
@@ -159,16 +173,15 @@ class RpcBridgeService : android.app.Service() {
     }
 
     private fun handleSnapshot(snap: PlaybackSnapshot) {
-        maybeResolveArtwork(snap)
-        if (shouldSend(snap)) {
-            scope.launch { pushPresence(snap, force = false) }
-        }
+        ensureArtwork(snap, retryFailed = true)
+        scope.launch { pushPresence(force = false) }
     }
 
-    private fun shouldSend(snap: PlaybackSnapshot): Boolean {
+    private fun shouldSend(snap: PlaybackSnapshot, art: String?): Boolean {
         val last = lastSent ?: return true
         if (!snap.isSameTrack(last)) return true
         if (snap.isPlaying != last.isPlaying) return true
+        if (art != null && art != lastSentArt) return true // 文字だけ送った後に解決できた
         // シーク検知: 直前送信を現在まで外挿した位置と実位置の差。
         val drift = abs(snap.livePositionMs() - last.livePositionMs())
         return drift > 3_000
@@ -176,53 +189,125 @@ class RpcBridgeService : android.app.Service() {
 
     private fun resendCurrent() {
         val cur = PlaybackRepository.snapshot.value ?: return
-        scope.launch { pushPresence(cur, force = true) }
+        ensureArtwork(cur, retryFailed = true)
+        scope.launch { pushPresence(force = true) }
     }
 
     // ---- 送信 --------------------------------------------------------------
 
-    private suspend fun pushPresence(snap: PlaybackSnapshot, force: Boolean) {
-        sendMutex.withLock {
-            val key = trackKey(snap)
-            val art = if (settings.artworkEnabled && key == artworkKey) artworkUrl else null
-            val json = PresenceBuilder.presence(
-                snapshot = snap,
-                sourceId = settings.sourceId,
-                sourceName = settings.sourceName,
-                seq = ++seq,
-                artworkUrl = art,
-            )
-            val ok = client.send(json)
-            if (ok) lastSent = snap
-            val np = "${snap.artist} - ${snap.title}".trim(' ', '-')
-            BridgeStatus.set {
-                it.copy(
-                    lastNowPlaying = np,
-                    lastArtworkResolved = art != null,
-                    detail = if (ok) it.detail else "未送信(未接続)。再接続待ち…",
-                )
+    /**
+     * 「送信時点の」再生状態を送る。アートワーク解決中なら少し待って 1 通にまとめる。
+     * 待っている間に曲が変わったら、新しい曲のアートワークを待ち直す。
+     */
+    private suspend fun pushPresence(force: Boolean) {
+        while (true) {
+            val snap = PlaybackRepository.snapshot.value
+            val lookup = snap?.let { ensureArtwork(it, retryFailed = false) }
+            lookup?.await()
+            val settled = sendMutex.withLock {
+                val cur = PlaybackRepository.snapshot.value
+                if (cur != null && (snap == null || trackKey(cur) != trackKey(snap))) {
+                    false
+                } else {
+                    sendLocked(cur, lookup?.url, force)
+                    true
+                }
             }
-            updateNotification(if (snap.isPlaying) "♪ $np" else "⏸ $np")
+            if (settled) return
         }
     }
 
-    private fun maybeResolveArtwork(snap: PlaybackSnapshot) {
-        if (!settings.artworkEnabled) {
-            artworkUrl = null
-            artworkKey = null
+    /** sendMutex を保持して呼ぶこと。 */
+    private fun sendLocked(snap: PlaybackSnapshot?, art: String?, force: Boolean) {
+        if (snap == null) {
+            lastSent = null // TTL 更新を飛ばしたので、再生が戻ったら必ず送り直す
             return
         }
-        val key = trackKey(snap)
-        if (key == artworkKey && artworkUrl != null) return
-        artworkKey = key
-        artworkUrl = null
-        scope.launch {
-            val url = artwork.resolve(snap.title, snap.artist)
-            if (artworkKey == key) {
-                artworkUrl = url
-                val cur = PlaybackRepository.snapshot.value
-                if (cur != null && trackKey(cur) == key) pushPresence(cur, force = true)
+        val now = SystemClock.elapsedRealtime()
+        if (snap.isPlaying) {
+            pausedSnapshot = null
+            pauseCleared = false
+        } else if (!snap.isSameTrack(pausedSnapshot)) {
+            pausedSnapshot = snap
+            pausedAtMs = now
+            pauseCleared = false
+        } else if (!pauseCleared && now - pausedAtMs >= PAUSE_CLEAR_MS) {
+            sendClearLocked()
+            pauseCleared = true
+        }
+        if (pauseCleared) return // 再生再開か曲変更まで送らない(ready 時の再送も含む)
+        if (!force && !shouldSend(snap, art)) return
+
+        val json = PresenceBuilder.presence(
+            snapshot = snap,
+            sourceId = settings.sourceId,
+            sourceName = settings.sourceName,
+            seq = ++seq,
+            artworkUrl = art,
+        )
+        if (client.send(json)) {
+            lastSent = snap
+            lastSentArt = art
+        }
+        val np = "${snap.artist} - ${snap.title}".trim(' ', '-')
+        // 接続の失敗理由(detail)は BridgeClient が出すので、ここでは触らない。
+        BridgeStatus.set { it.copy(lastNowPlaying = np, lastArtworkResolved = art != null) }
+        updateNotification(if (snap.isPlaying) "♪ $np" else "⏸ $np")
+    }
+
+    /** sendMutex を保持して呼ぶこと。 */
+    private fun sendClearLocked() {
+        client.send(PresenceBuilder.clear(settings.sourceId))
+        lastSent = null
+        BridgeStatus.set { it.copy(lastNowPlaying = null, lastArtworkResolved = false) }
+        updateNotification("再生を待機中")
+    }
+
+    /**
+     * この曲のアートワーク検索を返す(無ければ開始する)。通信に失敗した検索は、
+     * retryFailed かつ一定時間が経っている場合だけやり直す(キープアライブでは再検索しない)。
+     */
+    private fun ensureArtwork(snap: PlaybackSnapshot, retryFailed: Boolean): ArtworkLookup? =
+        synchronized(artworkLock) {
+            if (!settings.artworkEnabled) {
+                artworkLookup = null
+                return@synchronized null
             }
+            val key = trackKey(snap)
+            val current = artworkLookup
+            if (current != null && current.key == key) {
+                val failedAt = current.failedAtMs
+                val retry = retryFailed && failedAt != null &&
+                    SystemClock.elapsedRealtime() - failedAt >= ARTWORK_RETRY_MS
+                if (!retry) return@synchronized current
+            }
+            val lookup = ArtworkLookup(key)
+            artworkLookup = lookup
+            val resolver = artwork
+            scope.launch {
+                try {
+                    lookup.url = resolver.resolve(snap.title, snap.artist)
+                } catch (_: IOException) {
+                    lookup.failedAtMs = SystemClock.elapsedRealtime()
+                } finally {
+                    lookup.done.complete()
+                }
+                if (lookup.url != null) pushPresence(force = false)
+            }
+            lookup
+        }
+
+    /** 1 曲分のアートワーク検索。 */
+    private class ArtworkLookup(val key: String) {
+        private val startedAtMs = SystemClock.elapsedRealtime()
+        val done = Job()
+        @Volatile var url: String? = null
+        @Volatile var failedAtMs: Long? = null
+
+        /** 検索開始から ARTWORK_WAIT_MS が過ぎるまで、完了を待つ。 */
+        suspend fun await() {
+            val remaining = startedAtMs + ARTWORK_WAIT_MS - SystemClock.elapsedRealtime()
+            withTimeoutOrNull(remaining) { done.join() }
         }
     }
 
@@ -234,13 +319,13 @@ class RpcBridgeService : android.app.Service() {
     private fun scheduleStop() {
         if (graceJob?.isActive == true) return
         graceJob = scope.launch {
-            delay(settings.graceSeconds * 1000L)
-            if (PlaybackRepository.snapshot.value == null) {
-                client.send(PresenceBuilder.clear(settings.sourceId))
-                lastSent = null
-                delay(200) // clear フレームを送り切る猶予
-                stopSelf()
+            // 曲間の一瞬の消失では消さない。PC 側 TTL(30s)より先に clear する。
+            delay(CLEAR_DELAY_MS)
+            sendMutex.withLock {
+                if (PlaybackRepository.snapshot.value == null) sendClearLocked()
             }
+            delay(settings.graceSeconds * 1000L - CLEAR_DELAY_MS)
+            if (PlaybackRepository.snapshot.value == null) stopSelf()
         }
     }
 
@@ -254,8 +339,7 @@ class RpcBridgeService : android.app.Service() {
     private suspend fun keepaliveLoop() {
         while (scope.isActive) {
             delay(settings.keepaliveSeconds * 1000L)
-            val cur = PlaybackRepository.snapshot.value ?: continue
-            pushPresence(cur, force = true) // TTL 更新(一時停止中も維持)
+            pushPresence(force = true) // TTL 更新(一時停止中は PAUSE_CLEAR_MS まで維持)
         }
     }
 
@@ -309,5 +393,14 @@ class RpcBridgeService : android.app.Service() {
         @Volatile var isRunning = false
             private set
         private const val NOTIF_ID = 1001
+
+        /** セッション消失から clear を送るまでの猶予。 */
+        private const val CLEAR_DELAY_MS = 3_000L
+        /** 一時停止がこれだけ続いたら表示を消す。 */
+        private const val PAUSE_CLEAR_MS = 5 * 60_000L
+        /** 曲変更時にアートワーク解決を待つ上限。 */
+        private const val ARTWORK_WAIT_MS = 1_500L
+        /** 通信に失敗したアートワーク検索をやり直すまでの最短間隔。 */
+        private const val ARTWORK_RETRY_MS = 60_000L
     }
 }

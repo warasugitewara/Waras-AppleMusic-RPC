@@ -1,6 +1,7 @@
 package com.warasugi.amrpc.data
 
 import android.content.Context
+import android.content.SharedPreferences
 
 /**
  * 設定の保管。依存を増やさないため SharedPreferences を直接使う。
@@ -16,9 +17,22 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_ENABLED, true)
         set(v) = prefs.edit().putBoolean(KEY_ENABLED, v).apply()
 
-    /** PC の到達先。Twingate の Resource DNS か IP。例: 100.x.x.x または pc.twingate */
+    private var enabledListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+
+    /** 「有効」の変更を監視する(メインスレッドで通知される)。null で解除。 */
+    fun observeEnabled(onChange: (() -> Unit)?) {
+        enabledListener?.let { prefs.unregisterOnSharedPreferenceChangeListener(it) }
+        // prefs 側は弱参照でしか持たないため、フィールドに保持する。
+        enabledListener = onChange?.let { callback ->
+            SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == KEY_ENABLED) callback()
+            }.also { prefs.registerOnSharedPreferenceChangeListener(it) }
+        }
+    }
+
+    /** PC の到達先 IP。自宅 LAN または WireGuard 経由で直接届くもの。例: 192.168.x.x */
     var host: String
-        get() = prefs.getString(KEY_HOST, "") ?: ""
+        get() = (prefs.getString(KEY_HOST, "") ?: "").trim()
         set(v) = prefs.edit().putString(KEY_HOST, sanitizeHost(v)).apply()
 
     var port: Int
@@ -27,7 +41,7 @@ class Settings(context: Context) {
 
     /** PC 側 .env の BRIDGE_TOKEN と一致させる。 */
     var token: String
-        get() = prefs.getString(KEY_TOKEN, "") ?: ""
+        get() = (prefs.getString(KEY_TOKEN, "") ?: "").trim() // 貼り付け時の空白・改行を除去
         set(v) = prefs.edit().putString(KEY_TOKEN, v).apply()
 
     var sourceId: String

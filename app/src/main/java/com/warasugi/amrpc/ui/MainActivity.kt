@@ -174,7 +174,7 @@ private fun ScreenRoot() {
                     }
                     OutlinedTextField(
                         value = host, onValueChange = { host = it },
-                        label = { Text("PC ホスト (Twingate の IP / Resource DNS)") },
+                        label = { Text("PC の IP アドレス (自宅 LAN / WireGuard 経由)") },
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -249,7 +249,11 @@ private fun ScreenRoot() {
                     save()
                     val intent = Intent(context, RpcBridgeService::class.java)
                         .setAction(RpcBridgeService.ACTION_RELOAD)
-                    ContextCompat.startForegroundService(context, intent)
+                    if (enabled) {
+                        ContextCompat.startForegroundService(context, intent)
+                    } else {
+                        context.stopService(intent)
+                    }
                 }, modifier = Modifier.weight(1f)) { Text("接続/再接続") }
             }
             OutlinedButton(

@@ -62,6 +62,8 @@ class MediaListenerService : NotificationListenerService() {
         val component = ComponentName(this, MediaListenerService::class.java)
         try {
             msm.addOnActiveSessionsChangedListener(sessionsListener, component)
+            // 「有効」の切替を、次の再生イベントを待たずに反映する。
+            settings.observeEnabled { reevaluate() }
             reevaluate()
             Log.i(TAG, "listener connected; session monitoring active")
         } catch (e: SecurityException) {
@@ -70,6 +72,7 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        settings.observeEnabled(null)
         runCatching { msm.removeOnActiveSessionsChangedListener(sessionsListener) }
         detach()
         PlaybackRepository.update(null)
@@ -86,6 +89,7 @@ class MediaListenerService : NotificationListenerService() {
         if (!settings.enabled) {
             detach()
             PlaybackRepository.update(null)
+            stopService(Intent(this, RpcBridgeService::class.java)) // 停止時に clear も送られる
             return
         }
 
@@ -111,6 +115,10 @@ class MediaListenerService : NotificationListenerService() {
     }
 
     private fun emitFromTracked() {
+        if (!settings.enabled) {
+            refresh(emptyList())
+            return
+        }
         val controller = trackedController ?: run {
             PlaybackRepository.update(null)
             return
